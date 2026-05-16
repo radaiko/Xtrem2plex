@@ -64,24 +64,69 @@ EpisodeEntry
   size_bytes: int | None
 ```
 
-`paths` is the index the WebDAV/proxy layers query. Built once per refresh.
-The size cache (keyed `(account_id, upstream_id)`) is loaded at startup and
-merged into `ItemSource.size_bytes` / `*.size_bytes` on lookup.
+`paths` is the index the WebDAV/proxy layers query, built once per refresh:
+
+```
+PathNode
+  path: str
+  kind: Literal["dir", "file"]
+  children: list[str]                    # child paths; [] for files
+  entry: MovieEntry | EpisodeEntry | None  # set for file nodes
+  size_bytes: int | None                 # file nodes only
+```
+
+Every directory node stores `children` explicitly so `PROPFIND` Depth 1 is
+O(children), never a prefix scan of the whole catalog.
+
+`size_bytes` is **resolved at build time** (see Step 4), not lazily — the size
+cache (keyed `(account_id, upstream_id)`) is the persistent store of resolved
+sizes and is consulted first so only new items are probed.
 
 Cross-account dedup keeps **one** entry but **unions** its `sources` list, so
 the proxy can pick whichever account has a free slot. `account_strategy` only
 sets the *order* in which free candidate accounts are tried.
 
+## Concurrency model — the per-account slot
+
+The provider allows **1 concurrent stream per account**. A single rclone
+playback, however, issues **several concurrent HTTP requests** for one file
+(header probe, tail/moov probe, read-ahead downloaders). The bridge must not
+mistake those for competing streams. One `AccountSlots` manager owns all of it:
+
+- **State:** per account, `active: dict[file_path, int]` — a refcount of
+  in-flight requests per file currently served on that account. Mutated only
+  under one `asyncio.Lock`; critical sections contain no `await`.
+- **Acquire for a GET (`entry`):**
+  1. Candidate accounts = `entry.sources` account ids, in `account_strategy`
+     order.
+  2. If the file is **already active** on a candidate account → reuse it,
+     increment the refcount. (Same-file concurrent connections collapse onto
+     one account = one upstream stream.)
+  3. Else claim a candidate account with **no active files**.
+  4. None free → caller returns `503` + `Retry-After`. The proxy uses this
+     **non-blocking** form.
+- **Acquire for build / size `HEAD`:** the **blocking** form — `await`s a free
+  slot on the target account, with a multi-minute timeout; on timeout the API
+  call fails and per-library isolation marks the library `stale`.
+- **Release:** decrement the refcount; at zero, drop the file; the account is
+  free when it has no active files. Release is **idempotent** and runs in the
+  streaming generator's `finally`, so a client disconnect (`GeneratorExit`)
+  frees the slot exactly once.
+
+Guarantees: 2 different files always reach 2 accounts when each is on a free
+one; N concurrent connections to the *same* file never self-deadlock; and build
+API calls never run on an account that is mid-playback.
+
 ## Per-step detail
 
 ### Step 1 — `chore: project scaffold`
 - `pyproject.toml` (deps, ruff/mypy/pytest config, `xtream-bridge` + CLI entry
-  points), `uv.lock` (see Q3), full directory layout, every module present with
+  points), `uv.lock` (see Q1), full directory layout, every module present with
   a role docstring, `__main__.py` stub that exits 0.
 - mypy config: `strict = true` for `src/`; add `ignore_missing_imports` /
   module overrides for `apscheduler` if its stubs are incomplete.
 - **Test focus:** `python -m xtream_bridge` exits cleanly; package imports.
-- **Risk:** `uv.lock` needs index access (Q3).
+- **Risk:** `uv.lock` needs index access (Q1).
 - **Checkpoint:** layout matches brief; tooling runs green on an empty project.
 
 ### Step 2 — `feat: config and naming`
@@ -104,10 +149,9 @@ sets the *order* in which free candidate accounts are tried.
   actions, defensive coercion (tmdb field variants, year types, missing
   `container_extension` → `mkv`, dict/array/`{}` responses, HTML-as-200 →
   explicit exception). 60 s build timeout, 10 s proxy timeout.
-- **Per-account `StreamSlot`** (`asyncio.Semaphore(1)`) lives here or in a small
-  shared module; every upstream call (API and byte-proxy) acquires it. API
-  calls consume the slot, so the client exposes a slot-acquiring wrapper and
-  callers never bypass it.
+- **`AccountSlots` manager** (see Concurrency model) lives in a small shared
+  module; the client never issues an upstream call without holding a slot, and
+  exposes only slot-acquiring methods so no caller can bypass it.
 - Fixtures in `tests/fixtures/` synthesised with the quirks baked in.
 - **Test focus:** `test_xtream_client.py` — every quirk via `respx`; slot is
   held for the duration of a call and released after.
@@ -121,18 +165,28 @@ sets the *order* in which free candidate accounts are tried.
   `sources`** across accounts, per-library failure isolation + `stale`.
   `persistence.py` — atomic JSON read/write, corrupt-file rename to
   `.broken-{ts}`.
-- **Serial-per-account fetching:** all API calls go through the per-account
-  slot; the two accounts build in parallel, calls within one account are
-  serialised. `get_series_info` runs one series at a time per account (no
-  fan-out semaphore > 1). Slot acquired per-call so playback can interleave.
-- `account_strategy` is recorded on the catalog as the candidate-ordering hint
-  for the proxy — it no longer assigns accounts at build time.
+- **Serial per account, parallel across accounts:** every API call holds the
+  blocking slot; calls within one account serialise, the two accounts build
+  concurrently. The slot is acquired per call so playback interleaves.
+- **Incremental series refresh:** carry forward the previous catalog's episode
+  data; call `get_series_info` only for series whose `series_id` is new or
+  whose `last_modified` / episode count changed — avoids a 1–3 h full rebuild.
+- **Build-time size resolution:** for every entry source not already in
+  `size_cache.json`, issue an upstream `HEAD` (through the slot) and store the
+  resolved `Content-Length`. Sizes are thus correct before Plex's first scan;
+  the 4 GiB placeholder is used only for sources whose `HEAD` failed (logged,
+  retried next build).
+- `account_strategy` is recorded on the catalog as the proxy's
+  candidate-ordering hint — it does not assign accounts at build time.
 - **Test focus:** `test_catalog_dedup.py`, `test_category_matching.py`,
-  `test_library_isolation.py` — dedup keys, `sources` union across accounts,
-  normalisation (match-only diacritic strip, display keeps umlauts), conflict
-  priority, one library failing leaves others intact.
+  `test_library_isolation.py`, `test_incremental_refresh.py` — dedup keys,
+  `sources` union across accounts, normalisation (match-only diacritic strip,
+  display keeps umlauts), conflict priority, one library failing leaves others
+  intact, unchanged series skip `get_series_info`, a size-cache hit avoids
+  `HEAD`.
 - **Checkpoint:** builder is deterministic and isolated; cross-account dups
-  produce one entry with two `sources`; persistence round-trips.
+  produce one entry with two `sources`; a second build re-probes nothing;
+  persistence round-trips.
 
 ### Step 5 — `feat: cli`
 - `cli.py` — Typer app: `categories` (rich table, `--grep`/`-i`/`--account`/
@@ -145,29 +199,35 @@ sets the *order* in which free candidate accounts are tried.
 - `webdav.py` — `OPTIONS`, `PROPFIND` (Depth 0/1, RFC 4918 XML, `xmlns:D="DAV:"`,
   207 multistatus), directory HTML index, write verbs → 403. `auth.py` — basic
   auth dependency, 401 + `WWW-Authenticate` realm.
+- Depth 1 lists `PathNode.children` directly — no prefix scan. `getcontentlength`
+  comes from the build-resolved catalog (placeholder only for `HEAD`-failed
+  items). The `DAV:` header advertises `1` only (no `LOCK`).
 - Routing note: register custom verbs via Starlette routes with explicit
   `methods=[...]` on a catch-all `/{path:path}`.
 - **Test focus:** `test_webdav_propfind.py` — XML well-formedness, namespaces,
-  Depth handling, file vs collection, missing-path 207/404, placeholder vs
-  resolved `getcontentlength`; auth tests.
+  Depth handling, file vs collection, missing-path 207/404, `getcontentlength`
+  from catalog; auth tests.
 - **Checkpoint:** `PROPFIND /` returns 207 with enabled libraries.
 
 ### Step 7 — `feat: byte proxy`
 - `proxy.py` — `GET` (stream via `aiter_bytes`, forward `Range` verbatim,
   mirror status/headers, 5xx/timeout → 502, 404 → 404 + `upstream_item_missing`,
-  client-disconnect closes upstream), `HEAD` (size cache → upstream HEAD →
-  cache on disk). Never buffer full body.
-- **Dynamic account selection:** for each request, iterate the entry's
-  `sources` in `account_strategy` order, try to acquire that account's slot
-  non-blocking; use the first that succeeds. If none is free, return `503` with
-  `Retry-After`. Hold the slot for the whole streamed response; release it in a
-  `finally` (and on client disconnect).
+  client-disconnect closes upstream), `HEAD` (catalog/size-cache → fall back to
+  a transient upstream `HEAD`). Never buffer the full body.
+- **Slot handling:** acquire the file's slot via `AccountSlots` (non-blocking)
+  *before* opening upstream; if no candidate account is free return `503` +
+  `Retry-After`. Concurrent requests for the *same* file reuse the account
+  already serving it and **must never 503 each other**. The upstream `httpx`
+  stream is opened and the slot released inside the `StreamingResponse`
+  generator's `try/finally`, so normal completion *and* client disconnect
+  (`GeneratorExit`) each release exactly once (idempotent release).
 - **Test focus:** `test_proxy_range.py` via `respx` — Range forwarding, 206 +
   `Content-Range` mirroring, full-file 200, disconnect cancels upstream and
-  releases the slot, 502/404 paths, all-slots-busy → 503, multi-source entry
-  picks the free account.
-- **Checkpoint:** a Range GET streams 206 with a single upstream request; a
-  second concurrent GET uses the other account; a third gets 503.
+  releases the slot, 502/404 paths, two concurrent GETs for the *same* file
+  share one account (no 503), two GETs for *different* files use both accounts,
+  a third different-file GET gets 503.
+- **Checkpoint:** same-file concurrency never self-deadlocks; different-file
+  concurrency uses both accounts; the slot is always released.
 
 ### Step 8 — `feat: scheduler and lifespan`
 - `scheduler.py` — apscheduler cron (`BRIDGE_CATALOG_REFRESH_CRON`). `main.py`
@@ -178,7 +238,8 @@ sets the *order* in which free candidate accounts are tried.
 - **Checkpoint:** boot + scheduled refresh wired; failure modes honoured.
 
 ### Step 9 — `feat: ops endpoints`
-- `/healthz` (200/503 + brief's body schema), `/metrics` (Prometheus,
+- `/healthz` (200/503 + brief's body schema, **unauthenticated** — see
+  analysis §6), `/metrics` (Prometheus, behind auth,
   `xtream_bridge_` prefix), `POST /admin/refresh` (202 + job id, background),
   `GET /admin/categories` (live fetch), `GET /admin/catalog` (inspect).
   `metrics.py`, `logging_setup.py` (structlog JSON).
@@ -187,10 +248,16 @@ sets the *order* in which free candidate accounts are tried.
 
 ### Step 10 — `chore: dockerfile and compose`
 - Multi-stage `Dockerfile` (builder: `uv sync --frozen --no-dev`; runtime:
-  non-root `bridge` uid 1000, pure-Python healthcheck, `CMD python -m
-  xtream_bridge`). `.dockerignore`, `docker-compose.example.yml`,
-  `rclone.conf` snippet for the README.
-- **Checkpoint:** image builds; healthcheck script valid.
+  non-root `bridge` uid 1000, pure-Python healthcheck against the
+  **unauthenticated** `/healthz`, `CMD python -m xtream_bridge`).
+  `.dockerignore`, `docker-compose.example.yml`, `rclone.conf` snippet.
+- Compose: `start_period` generous (the cold first build resolves sizes via
+  `HEAD` and can take many minutes) so `depends_on: service_healthy` does not
+  trip before it finishes; README documents tuning it down once a cache exists.
+- README rclone notes cover `--vfs-cache-mode full` and tuning to keep per-file
+  connection counts low (see analysis Q2).
+- **Checkpoint:** image builds; healthcheck script returns 0 against a healthy
+  container.
 
 ### Step 11 — `docs: readme`
 - Full `README.md`: summary, ASCII diagram, discovery-flow walkthrough, rclone
@@ -205,18 +272,18 @@ sets the *order* in which free candidate accounts are tried.
   ...])` on a catch-all; FastAPI's decorator sugar doesn't cover `PROPFIND`.
 - **Atomic swap:** `app.state.catalog = new_catalog` — a single attribute
   rebind is atomic under the GIL; readers always see a complete catalog.
-- **No global mutable state** except that catalog reference and the
-  per-account `StreamSlot` semaphores (their `Semaphore(1)` state is the
-  intended shared concurrency primitive — created once at startup, never
-  rebound, shared by build / `HEAD` / proxy).
-- **Per-account slot:** `dict[account_id, asyncio.Semaphore(1)]`. Every upstream
-  HTTP call acquires the relevant slot; build acquires per-call, the proxy
-  holds it for the response lifetime. Models the provider's 1-stream limit.
-- **mypy --strict:** expect to add per-module import-ignore overrides for
-  `apscheduler` (and any other untyped dep) — keep these minimal and listed in
-  `pyproject.toml`.
-- **All I/O async**; no blocking calls in request handlers (incl. disk reads of
-  the size cache — guard with a small in-memory copy refreshed on write).
+- **No global mutable state** except the catalog reference and the single
+  `AccountSlots` manager (created once at startup, never rebound).
+- **Slot accounting:** the `AccountSlots` manager (see Concurrency model) is the
+  one concurrency primitive — shared by build, request `HEAD`, and proxy. It
+  accounts by `(account, file)`, never by raw HTTP request, so same-file
+  concurrent connections never self-deadlock.
+- **Size cache:** an in-memory dict is the read path; writes (build-time, plus
+  rare request-time `HEAD` misses) go through one `asyncio.Lock` and an atomic
+  temp-file rename so concurrent writers cannot clobber `size_cache.json`.
+- **mypy --strict:** expect per-module import-ignore overrides for `apscheduler`
+  (and any other untyped dep) — keep minimal and listed in `pyproject.toml`.
+- **All I/O async**; no blocking calls in request handlers.
 - **Logging:** structlog JSON only, no `print`. Range GETs at DEBUG, others at
   INFO. Every logged URL passes through `url_sanitizer`.
 
@@ -225,8 +292,11 @@ sets the *order* in which free candidate accounts are tried.
 - [ ] `docker compose up -d` brings up bridge + rclone.
 - [ ] `curl -u plex:changeme -X PROPFIND http://localhost:8000/` → 207 with
       enabled library dirs.
-- [ ] `curl -u plex:changeme http://localhost:8000/healthz` → 200 once built.
+- [ ] `curl http://localhost:8000/healthz` (no auth) → 200 once built.
 - [ ] Plex scans `/mnt/iptv-vod/movies/` and matches with TMDb IDs present.
-- [ ] A playback request yields 206 + streaming bytes + a single upstream
-      request in logs.
+- [ ] A playback request yields 206 + streaming bytes.
+- [ ] Multiple concurrent Range requests for one file never 503 each other.
+- [ ] Two concurrent playbacks of different items succeed; a third that needs
+      an occupied account returns 503.
+- [ ] A second catalog build re-probes no sizes already in `size_cache.json`.
 - [ ] `uv run pytest -q && uv run ruff check && uv run mypy --strict src/` clean.
